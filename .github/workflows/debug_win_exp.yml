@@ -1,0 +1,66 @@
+name: debug-win-exp
+on:
+  push:
+    branches: ['debug/**']
+permissions:
+  contents: read
+jobs:
+  quick:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: System
+        shell: pwsh
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+          (Get-Item "$env:SystemRoot\System32\ucrtbase.dll").VersionInfo.FileVersion
+      - name: fmaf check
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File debug\windows_fmaf_check.ps1
+      - name: exp harness with MSVC
+        shell: cmd
+        run: |
+          for /f "delims=" %%x in ('"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property InstallationPath') do set VSPATH=%%x
+          call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          mkdir inc_base
+          xcopy /e /q /i mlx inc_base\mlx >nul
+          copy /y debug\math_base.h inc_base\mlx\backend\cpu\simd\math.h >nul
+          cl /nologo /std:c++20 /O2 /EHsc /DNDEBUG /W0 /Iinc_base debug\win_exp.cpp /Fe:exp_base.exe || exit /b 1
+          cl /nologo /std:c++20 /O2 /EHsc /DNDEBUG /W0 /I. debug\win_exp.cpp /Fe:exp_pr.exe || exit /b 1
+          echo ==== base
+          exp_base.exe
+          echo ==== pr
+          exp_pr.exe
+  full:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [pr, base]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Use the original math.h
+        if: matrix.variant == 'base'
+        shell: cmd
+        run: copy /y debug\math_base.h mlx\backend\cpu\simd\math.h
+      - name: Build
+        shell: cmd
+        env:
+          DEBUG: 0
+        run: |
+          for /f "delims=" %%x in ('"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property InstallationPath') do set VSPATH=%%x
+          call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          python -m pip install -q cmake ninja setuptools wheel numpy ml_dtypes pytest pytest-xdist typing_extensions || exit /b 1
+          python -m pip install --no-build-isolation -e . -v > build.log 2>&1 || (powershell -Command "Get-Content build.log -Tail 60" & exit /b 1)
+      - name: Diagnose
+        shell: cmd
+        env:
+          DEVICE: cpu
+        run: |
+          python debug\softmax_diag.py 500
+          cd python\tests
+          for /l %%i in (1,1,12) do python -m pytest -q test_ops.py -k "test_softmax or test_exp" 2>&1 | findstr /r "passed failed"
